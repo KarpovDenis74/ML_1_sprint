@@ -516,6 +516,98 @@ def _measurements(report: dict | None, diagnostics: dict | None) -> str:
     )
 
 
+def _rows(name: str) -> list[dict] | None:
+    path = ROOT / "outputs" / name
+    if not path.exists():
+        return None
+    from cardgen.io_utils import load_jsonl
+
+    return load_jsonl(path)
+
+
+def _repair_budget() -> str:
+    rows = _rows("details.jsonl")
+    if not rows:
+        return ""
+    retries = [row for row in rows if int(row.get("attempts") or 0) >= 2]
+    if not retries:
+        return "В сохранённом прогоне повторных запросов не было."
+
+    def second(row: dict) -> int:
+        return int(row.get("input_tokens") or 0) - int(row.get("first_prompt_tokens") or 0)
+
+    singles = [row for row in rows if int(row.get("attempts") or 0) == 1]
+    matched = sum(1 for row in singles if row.get("input_tokens") == row.get("first_prompt_tokens"))
+    example = sorted((row for row in retries if row.get("valid")), key=lambda row: row["product_id"])
+    shown = example[0] if example else retries[0]
+    worst = max(retries, key=second)
+    max_first = max(int(row.get("first_prompt_tokens") or 0) for row in rows)
+    first_over = sum(1 for row in rows if int(row.get("first_prompt_tokens") or 0) > 1500)
+    second_over = sum(1 for row in retries if second(row) > 1500)
+    outcome = "после исправления карточка валидна" if shown.get("valid") else "карточка так и осталась невалидной"
+    return (
+        f"Лимит 1500 проверяется и на повторном запросе. "
+        f"У карточек с одной попыткой `input_tokens` совпадает с `first_prompt_tokens` "
+        f"({matched} из {len(singles)}), поэтому вход исправления — разность суммы и первого запроса. "
+        f"Повторов {len(retries)}. "
+        f"{shown['product_id']}: первый вход {shown['first_prompt_tokens']} токенов, "
+        f"запрос на исправление {second(shown)} токенов, {outcome}. "
+        f"По всему прогону максимум первого входа — {max_first}, "
+        f"максимум повторного — {second(worst)} ({worst['product_id']}). "
+        f"Свыше 1500 на первом запросе — {first_over}, на повторе — {second_over}."
+    )
+
+
+def _api_reason_note() -> str:
+    details = _rows("api_details.jsonl")
+    comparison = _load("api_comparison.json")
+    if not details or not comparison:
+        return ""
+    from collections import Counter
+
+    invalid = [row for row in details if not row.get("valid")]
+    recorded: Counter[str] = Counter()
+    for row in invalid:
+        for code in row.get("errors") or []:
+            recorded[code] += 1
+    recorded_text = ", ".join(f"{name} {count}" for name, count in recorded.most_common()) or "нет"
+    summary = comparison.get("errors_by_reason") or {}
+    summary_text = ", ".join(f"{name} {count}" for name, count in summary.items()) or "нет"
+    sample = None
+    samples = _load("api_invalid_samples.json")
+    if samples:
+        items = samples.get("items") or []
+        sample = items[0] if items else None
+    example = ""
+    if sample:
+        product_id = sample.get("product_id")
+        raw = (sample.get("raw") or "").lstrip()
+        if raw.startswith("{") or raw.startswith("```"):
+            kind = "ответ начинается с JSON или ограждения, но целиком не проходит разбор"
+        else:
+            kind = "ответ начинается с рассуждения модели, готового объекта в начале нет"
+        codes = ", ".join(sample.get("errors") or []) or "json"
+        example = (
+            f" Пример {product_id}: в `api_invalid_samples.json` причина {codes}, {kind}. "
+            f"В `api_predictions.jsonl` на этой строке пустая заготовка."
+        )
+    gpu = _rows("details.jsonl") or []
+    json_only = sum(1 for row in gpu if row.get("errors") == ["json"])
+    gpu_note = ""
+    if json_only:
+        gpu_note = (
+            f" Та же подмена в прогоне на T4: {json_only} карточек с причиной `json` в `details.jsonl` "
+            f"в сводке брака разошлись по пустым полям заготовки. "
+            f"Доля валидных от этого не меняется."
+        )
+    return (
+        f"Сводка брака API построена повторной проверкой выгрузки. "
+        f"В `api_details.jsonl` у невалидных карточек записано: {recorded_text}. "
+        f"`api_comparison.json` после проверки пустых заготовок пишет: {summary_text}."
+        f"{example}{gpu_note}"
+    )
+
+
 def render_readme(report: dict | None = None) -> str:
     if report is None:
         stored = _load("report.json")
@@ -577,6 +669,8 @@ def render_readme(report: dict | None = None) -> str:
 
 {_api_errors(api_full)}
 
+{_api_reason_note()}
+
 В latency API входит сеть и очередь провайдера, у локальной модели этого слагаемого нет. Сравнивать скорость по этому столбцу как чистую скорость модели нельзя; для решения важны цена и доля валидных. Качество на задаче видно по доле валидных на одинаковом промпте. Что дешевле — по столбцу стоимости 1000 карточек и по расчёту в последнем разделе.
 
 ## Замеры
@@ -609,6 +703,8 @@ def render_readme(report: dict | None = None) -> str:
 Отдельное сжатие отзывов моделью на длинных товарах удвоило бы число запросов примерно у 15% каталога и добавило бы и время, и выходные токены. После дедупликации терять уже почти нечего: остаются сами оценки, а не их копии.
 
 {_budget_paragraph()}
+
+{_repair_budget()}
 
 ## Оптимизации
 
