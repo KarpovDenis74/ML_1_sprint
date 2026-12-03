@@ -39,6 +39,39 @@ def evaluate_predictions(
     }
 
 
+def summarize_answer_shape(details: list[dict[str, Any]]) -> dict[str, Any]:
+    """Четыре непересекающихся исхода. Их сумма равна числу карточек."""
+    counts: Counter[str] = Counter(str(row.get("parse_outcome") or "not_obtained") for row in details)
+    reasons: Counter[str] = Counter()
+    retry_reasons: Counter[str] = Counter()
+    failed_reasons: Counter[str] = Counter()
+    buckets = {
+        "recovered_first": reasons,
+        "after_retry": retry_reasons,
+        "not_obtained": failed_reasons,
+    }
+    for row in details:
+        bucket = buckets.get(str(row.get("parse_outcome")))
+        if bucket is None:
+            continue
+        for reason in row.get("recovery_reasons") or []:
+            bucket[str(reason)] += 1
+    n = len(details)
+    valid = sum(1 for row in details if row.get("valid"))
+    return {
+        "n": n,
+        "valid": valid,
+        "valid_rate": round(valid / n, 4) if n else 0.0,
+        "clean_first": counts["clean_first"],
+        "recovered_first": counts["recovered_first"],
+        "after_retry": counts["after_retry"],
+        "not_obtained": counts["not_obtained"],
+        "recovery_reasons": dict(reasons),
+        "retry_recovery_reasons": dict(retry_reasons),
+        "not_obtained_reasons": dict(failed_reasons),
+    }
+
+
 def summarize_details(details: list[dict[str, Any]]) -> dict[str, float]:
     n = len(details)
     if n == 0:

@@ -114,12 +114,28 @@ def write_run_files(
     concurrency: int,
     params: GenParams,
     json_mode: str,
+    backend: str = "vllm",
+    device: str = "",
 ) -> None:
+    from cardgen.metrics import summarize_answer_shape
+
     predictions, details, invalid = split_results(results)
     directory.mkdir(parents=True, exist_ok=True)
     write_jsonl(directory / "predictions.jsonl", predictions)
     write_jsonl(directory / "details.jsonl", details)
     write_json(directory / "invalid_samples.json", {"items": invalid[:30]})
+    shape = summarize_answer_shape(details)
+    shape.update(
+        {
+            "backend": backend,
+            "device": device,
+            "model": model,
+            "json_mode": json_mode,
+            "elapsed_sec": round(elapsed_sec, 3),
+            "concurrency": concurrency,
+        }
+    )
+    write_json(directory / "answer_shape.json", shape)
     write_json(
         directory / "run_meta.json",
         {

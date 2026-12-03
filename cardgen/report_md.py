@@ -294,6 +294,57 @@ def _api_errors(api_full: dict | None) -> str:
     )
 
 
+def _answer_shape(audit: dict | None) -> str:
+    if not audit:
+        return (
+            "Разбивка чистого JSON и восстановленных ответов пишется прогоном на Mac "
+            "в `outputs/mac_audit/answer_shape.json`. Цифры T4 выше её не заменяют."
+        )
+    def _reasons(key: str) -> str:
+        labels = {
+            "fence": "ограждение",
+            "prefix": "приставка",
+            "tail": "хвост",
+            "reasoning": "reasoning",
+        }
+        reasons = audit.get(key) or {}
+        return ", ".join(f"{labels.get(name, name)} {count}" for name, count in reasons.items()) or "нет"
+
+    reason_text = _reasons("recovery_reasons")
+    retry_text = _reasons("retry_recovery_reasons")
+    failed_text = _reasons("not_obtained_reasons")
+    valid_rate = float(audit.get("valid_rate") or 0.0)
+    return "\n".join(
+        [
+            "Доля валидных на T4 считает карточку, которую витрина может подставить в шаблон. "
+            "В неё входят и ответы, собранные не из чистого `content`: приставка перед JSON, "
+            "хвост после объекта, ограждение ``` и текст из `reasoning`, если итогового `content` нет.",
+            "",
+            "Чистый ответ — `json.loads` по всему `content` с первой попытки и пустой список замечаний `validate_card`. "
+            "Восстановление не отключается: карточка по-прежнему попадает в выгрузку. "
+            "Метка пишется в `details.jsonl` и не видна по одному словарю в `predictions.jsonl`. "
+            "Четыре строки ниже в сумме дают все карточки этого прогона и не подменяют 86% на T4.",
+            "",
+            f"Прогон на этом Mac: backend `{audit.get('backend')}`, устройство `{audit.get('device')}`, "
+            f"модель `{audit.get('model')}`, json-режим `{audit.get('json_mode')}`, concurrency {audit.get('concurrency')}. "
+            f"Товаров {audit.get('n')}, время {audit.get('elapsed_sec')} с, "
+            f"валидных {audit.get('valid')} ({valid_rate:.1%}). "
+            "Грамматики `guided_json` на Mac нет, поэтому время и цена этого прогона не заменяют замер на T4.",
+            "",
+            "| исход | карточек |",
+            "| --- | --- |",
+            f"| чистый JSON с первой попытки | {audit.get('clean_first', 0)} |",
+            f"| восстановлено (приставка, хвост, ограждение, reasoning) | {audit.get('recovered_first', 0)} |",
+            f"| получилось после повтора | {audit.get('after_retry', 0)} |",
+            f"| не получено | {audit.get('not_obtained', 0)} |",
+            "",
+            f"Причины восстановления на первой попытке: {reason_text}. "
+            f"На повторе, если карточка всё же стала валидной: {retry_text}. "
+            f"На последней неудачной попытке: {failed_text}.",
+        ]
+    )
+
+
 def _decision(report: dict | None) -> str:
     formula = (
         "Обе цены — из формул условия.\n\n"
@@ -540,6 +591,10 @@ def render_readme(report: dict | None = None) -> str:
 
 Пороги приёмки: доля валидных не ниже 80%, 300 карточек не дольше 8 минут, выбранный способ не дороже 25 ₽ за 1000.
 
+## Чистота ответа
+
+{_answer_shape(_load("mac_audit/answer_shape.json"))}
+
 ## Длинный вход
 
 У большинства товаров 4–25 отзывов. У популярных в benchmark их 90–220, суммарно до ~12 тысяч символов. Это больше 1500 токенов, если класть ленту как есть. Отзывы при этом сильно повторяются: одна и та же оценка приходит с приставками «Коротко:», «Что могу сказать:», «Пользуюсь месяц.», «Купил на замену старому.», «Брал для себя.», «В целом».
@@ -577,6 +632,15 @@ bash run_on_vm.sh
 ```
 
 По отдельности: `python tune_params.py`, `python run_batch.py --sweep 1,4,16,32 --sweep-n 40`, `python run_batch.py`, `python compare_api.py`, `python check_metrics.py --write-readme`.
+
+Разбивка чистоты ответа на Mac, без перезаписи прогона T4:
+
+```bash
+CARDGEN_BACKEND=local python run_batch.py --output-dir outputs/mac_audit --concurrency 1
+python check_metrics.py --write-readme
+```
+
+`CARDGEN_BACKEND=vllm` оставляет HTTP-сервер на `localhost:8000`. Без переменной Darwin считает модель локально, остальные системы ходят в vLLM.
 
 Проверка формул и валидатора без GPU: `python check_metrics.py --self-check` и `python -m unittest tests.test_core`.
 

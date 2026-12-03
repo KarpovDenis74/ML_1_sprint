@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
 
@@ -13,10 +14,10 @@ from cardgen.cost import (
     cost_vllm_per_1000,
 )
 from cardgen.generate import CardGenerator, GenParams
-from cardgen.metrics import build_report
+from cardgen.metrics import build_report, summarize_answer_shape
 from cardgen.prompt import EXAMPLE_CARD, dedupe_reviews, fit_product
 from cardgen.runner import ROOT
-from cardgen.validate import count_sentences, extract_json, validate_card
+from cardgen.validate import assess_answer, count_sentences, extract_json, validate_card
 from run_batch import choose_concurrency
 
 OFFICIAL = {
@@ -171,11 +172,7 @@ class RetryTests(unittest.TestCase):
             "reviews": ["Звук чистый", "На морозе садятся"],
         }
         bad = '{"product_id": "P-1", "description": "Коротко.", "pros": ["а"], "cons": ["б"], "tags": ["в"]}'
-        good_card = dict(EXAMPLE_CARD)
-        good_card["product_id"] = "P-1"
-        import json
-
-        good = json.dumps(good_card, ensure_ascii=False)
+        good = _card_text("P-1")
 
         class Completions:
             def __init__(self):
@@ -208,6 +205,116 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(result["input_tokens"], 200)
         self.assertEqual(result["output_tokens"], 80)
         self.assertEqual(completions.calls, 2)
+        self.assertEqual(result["parse_outcome"], "after_retry")
+
+
+def _card_text(product_id: str) -> str:
+    card = dict(EXAMPLE_CARD)
+    card["product_id"] = product_id
+    return json.dumps(card, ensure_ascii=False)
+
+
+def _generate(replies: list[tuple[str, str | None]]):
+    product = {
+        "product_id": "P-1",
+        "title": "Наушники",
+        "category": "Электроника",
+        "attributes": {"бренд": "X"},
+        "reviews": ["Звук чистый", "На морозе садятся"],
+    }
+
+    class Completions:
+        def __init__(self):
+            self.calls = 0
+
+        async def create(self, **kwargs):
+            text, reasoning = replies[self.calls]
+            self.calls += 1
+            extra = {"reasoning": reasoning} if reasoning else {}
+            message = SimpleNamespace(content=text, model_extra=extra)
+            choice = SimpleNamespace(message=message, finish_reason="stop")
+            usage = SimpleNamespace(prompt_tokens=100, completion_tokens=40)
+            return SimpleNamespace(choices=[choice], usage=usage)
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True):
+            return [0] * 100
+
+    generator = CardGenerator(client, Tokenizer(), "test-model", GenParams(max_attempts=2, json_mode="off"))
+    return asyncio.run(generator.generate_one(product))
+
+
+class AnswerShapeTests(unittest.TestCase):
+    def test_clean_json_is_not_recovered(self):
+        text = _card_text("P-1")
+        parsed = assess_answer(text, None)
+        self.assertTrue(parsed.clean)
+        self.assertEqual(parsed.reasons, ())
+        result = _generate([(text, None)])
+        self.assertEqual(result["parse_outcome"], "clean_first")
+        self.assertEqual(result["recovery_reasons"], [])
+
+    def test_prefix_tail_and_fence_are_recovered(self):
+        text = _card_text("P-1")
+        prefix = assess_answer("Вот ваш JSON\n" + text, None)
+        self.assertFalse(prefix.clean)
+        self.assertEqual(prefix.reasons, ("prefix",))
+        tail = assess_answer(text + "\nГотово.", None)
+        self.assertEqual(tail.reasons, ("tail",))
+        fenced = assess_answer("```json\n" + text + "\n```", None)
+        self.assertEqual(fenced.reasons, ("fence",))
+        both = assess_answer("Вот ваш JSON\n" + text + "\nГотово.", None)
+        self.assertEqual(both.reasons, ("prefix", "tail"))
+        result = _generate([("Вот ваш JSON\n" + text, None)])
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["parse_outcome"], "recovered_first")
+        self.assertEqual(result["recovery_reasons"], ["prefix"])
+
+    def test_reasoning_instead_of_content_is_recovered(self):
+        text = _card_text("P-1")
+        parsed = assess_answer("  ", text)
+        self.assertFalse(parsed.clean)
+        self.assertEqual(parsed.reasons, ("reasoning",))
+        self.assertEqual(parsed.card["product_id"], "P-1")
+        result = _generate([("", text)])
+        self.assertEqual(result["parse_outcome"], "recovered_first")
+        self.assertEqual(result["recovery_reasons"], ["reasoning"])
+
+    def test_empty_answer_stays_invalid(self):
+        parsed = assess_answer("", None)
+        self.assertIsNone(parsed.card)
+        self.assertFalse(parsed.clean)
+        result = _generate([("", None), ("", None)])
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["parse_outcome"], "not_obtained")
+        self.assertEqual(result["attempts"], 2)
+
+    def test_retry_wins_even_if_the_second_answer_was_recovered(self):
+        text = _card_text("P-1")
+        result = _generate([("", None), ("Вот ваш JSON\n" + text + "\nГотово.", None)])
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["parse_outcome"], "after_retry")
+        self.assertEqual(result["recovery_reasons"], ["prefix", "tail"])
+
+    def test_four_outcomes_cover_every_card(self):
+        summary = summarize_answer_shape(
+            [
+                {"valid": True, "parse_outcome": "clean_first", "recovery_reasons": []},
+                {"valid": True, "parse_outcome": "recovered_first", "recovery_reasons": ["prefix", "tail"]},
+                {"valid": True, "parse_outcome": "after_retry", "recovery_reasons": ["fence"]},
+                {"valid": False, "parse_outcome": "not_obtained", "recovery_reasons": []},
+            ]
+        )
+        total = (
+            summary["clean_first"]
+            + summary["recovered_first"]
+            + summary["after_retry"]
+            + summary["not_obtained"]
+        )
+        self.assertEqual(total, summary["n"])
+        self.assertEqual(summary["recovery_reasons"], {"prefix": 1, "tail": 1})
 
 
 class ConcurrencyTests(unittest.TestCase):

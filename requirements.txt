@@ -2,3 +2,5 @@ openai>=1.40.0
 tqdm>=4.66.0
 transformers>=4.44.0
 jinja2>=3.1.0
+# Локальная генерация на Mac. На GPU-ВМ torch ставится из индекса cu121 вместе с vLLM.
+torch>=2.2.0

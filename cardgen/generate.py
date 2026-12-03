@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from cardgen.prompt import fit_product, repair_message
-from cardgen.validate import extract_json, validate_card
+from cardgen.validate import assess_answer, validate_card
 
 # Схема не ограничивает длину description: модель не умеет считать символы,
 # а грамматический minLength на сотнях символов часто зацикливает декодирование.
@@ -152,6 +152,9 @@ class CardGenerator:
         issues: list[Any] = []
         finish_reasons: list[str] = []
         last_raw = ""
+        last_reasons: list[str] = []
+        outcome = "not_obtained"
+        success_reasons: list[str] = []
 
         while attempts < self.params.max_attempts:
             attempts += 1
@@ -175,16 +178,25 @@ class CardGenerator:
                 output_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
             choice = response.choices[0]
             finish_reasons.append(getattr(choice, "finish_reason", None) or "")
-            last_raw = _message_text(choice.message)
-            try:
-                card = extract_json(last_raw)
-            except ValueError as exc:
-                issues = [_ApiIssue("json", str(exc))]
+            content, reasoning = _message_parts(choice.message)
+            parsed = assess_answer(content, reasoning)
+            last_raw = parsed.text
+            last_reasons = list(parsed.reasons)
+            if parsed.card is None:
+                issues = [_ApiIssue("json", parsed.error or "в ответе нет JSON-объекта")]
                 messages = _with_repair(messages, last_raw, repair_message(product_id, issues))
                 continue
 
+            card = parsed.card
             issues = validate_card(card, product_id)
             if not issues:
+                if attempts == 1 and parsed.clean:
+                    outcome = "clean_first"
+                elif attempts == 1:
+                    outcome = "recovered_first"
+                else:
+                    outcome = "after_retry"
+                success_reasons = list(parsed.reasons)
                 break
             messages = _with_repair(messages, last_raw, repair_message(product_id, issues))
 
@@ -205,6 +217,8 @@ class CardGenerator:
             "truncated_input": budget["truncated"],
             "finish_reasons": finish_reasons,
             "last_raw": last_raw,
+            "parse_outcome": outcome,
+            "recovery_reasons": success_reasons if outcome != "not_obtained" else last_reasons,
         }
 
     async def _complete(
@@ -300,22 +314,30 @@ def _request_kwargs(
     return kwargs
 
 
-def _message_text(message: Any) -> str:
+def _message_parts(message: Any) -> tuple[str, str]:
+    """Возвращает content и reasoning по отдельности.
+
+    Подстановка reasoning вместо пустого content — уже восстановление, поэтому
+    разбор должен видеть оба поля, а не склеенную строку.
+    """
     content = getattr(message, "content", None) or ""
-    if content.strip():
-        return content
-    # Часть моделей OpenRouter кладёт текст в reasoning, а content оставляет пустым.
+    if not isinstance(content, str):
+        content = ""
+    reasoning = ""
     extra = getattr(message, "model_extra", None) or {}
     if isinstance(extra, dict):
         for key in ("reasoning", "reasoning_content"):
             value = extra.get(key)
             if isinstance(value, str) and value.strip():
-                return value
-    for key in ("reasoning", "reasoning_content"):
-        value = getattr(message, key, None)
-        if isinstance(value, str) and value.strip():
-            return value
-    return content
+                reasoning = value
+                break
+    if not reasoning.strip():
+        for key in ("reasoning", "reasoning_content"):
+            value = getattr(message, key, None)
+            if isinstance(value, str) and value.strip():
+                reasoning = value
+                break
+    return content, reasoning
 
 
 def _with_repair(
@@ -355,6 +377,8 @@ def _empty_result(
         "truncated_input": False,
         "finish_reasons": [],
         "last_raw": "",
+        "parse_outcome": "not_obtained",
+        "recovery_reasons": [],
     }
 
 

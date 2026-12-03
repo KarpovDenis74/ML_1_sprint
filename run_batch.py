@@ -24,6 +24,7 @@ from cardgen.runner import (
     take_subset,
     write_run_files,
 )
+from cardgen.runtime import detect_device, make_local_client, resolve_backend
 
 
 def parse_args() -> argparse.Namespace:
@@ -86,10 +87,22 @@ def choose_concurrency(rows: list[dict]) -> int:
     return int(chosen["concurrency"])
 
 
+def prepare_client(args, params):
+    backend = resolve_backend()
+    if backend == "local":
+        if args.json_mode is None:
+            params.json_mode = "off"
+        device = detect_device()
+        print(f"backend local, устройство {device}, json {params.json_mode}", flush=True)
+        return make_local_client(args.model), backend, device
+    print(f"backend vllm, {args.base_url}", flush=True)
+    return make_client(args.base_url, args.api_key, timeout=180), backend, ""
+
+
 async def run_sweep(args, params, products: list[dict]) -> None:
     subset = take_subset(products, args.sweep_n)
     levels = [int(item) for item in args.sweep.split(",") if item.strip()]
-    client = make_client(args.base_url, args.api_key, timeout=180)
+    client, _, _ = prepare_client(args, params)
     tokenizer = load_tokenizer(args.tokenizer or args.model)
     rows = []
     print(f"sweep: {len(subset)} товаров, concurrency {levels}", flush=True)
@@ -129,13 +142,15 @@ async def run_sweep(args, params, products: list[dict]) -> None:
 
 
 async def run_full(args, params, products: list[dict]) -> None:
+    client, backend, device = prepare_client(args, params)
     concurrency = args.concurrency
     sweep_path = args.output_dir / "sweep.json"
+    if concurrency is None and backend == "local":
+        concurrency = 1
     if concurrency is None and sweep_path.exists():
         concurrency = int(load_json_concurrency(sweep_path))
     if concurrency is None:
         concurrency = 16
-    client = make_client(args.base_url, args.api_key, timeout=180)
     tokenizer = load_tokenizer(args.tokenizer or args.model)
     generator = CardGenerator(client, tokenizer, args.model, params)
     if not args.no_probe:
@@ -155,6 +170,8 @@ async def run_full(args, params, products: list[dict]) -> None:
         concurrency=concurrency,
         params=params,
         json_mode=generator.params.json_mode,
+        backend=backend,
+        device=device,
     )
     valid = sum(1 for result in results if result["valid"])
     stats = long_input_stats(split_results(results)[1])

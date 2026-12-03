@@ -1,0 +1,22 @@
+{
+  "n": 300,
+  "valid": 269,
+  "valid_rate": 0.8967,
+  "clean_first": 262,
+  "recovered_first": 0,
+  "after_retry": 7,
+  "not_obtained": 31,
+  "recovery_reasons": {},
+  "retry_recovery_reasons": {
+    "fence": 6
+  },
+  "not_obtained_reasons": {
+    "fence": 13
+  },
+  "backend": "local",
+  "device": "mps",
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "json_mode": "off",
+  "elapsed_sec": 3550.131,
+  "concurrency": 1
+}
